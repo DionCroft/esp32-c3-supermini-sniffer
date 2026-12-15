@@ -63,10 +63,21 @@
  * scalar rmin/avg/rmax only - documented design choice).
  * Serial console (USB-Serial-JTAG, CRLF, case-insensitive):
  *   sweep [dwell_s] | sweep stop | home | ch N | diag | events | events clear
- *   | session [start|stop|list] | clients | oui
+ *   | session [start|stop|list] | clients | beacons | oui
  * API (additive): /api/sweep, /api/sweep/start?dwell=N, /api/sweep/stop,
  * /api/events, /api/session, /api/session/start, /api/session/stop,
- * /api/session/list, /api/session/export, /api/clients.
+ * /api/session/list, /api/session/export, /api/clients, /api/beacons.
+ * S7 (passive beacon quality): per-BSS telemetry on the existing beacon
+ * classification (t==0,s==8): TSF-clock inter-beacon gap (largest gap,
+ * saturating missed-beacon estimate from gap>3x interval ONLY - S7-fix1:
+ * seqctl decode fixed and seq used purely as a retransmit/duplicate filter,
+ * the old seq-delta missed path was a spec double-add and is removed)
+ * and a saturating backward/anomalous-TSF jump counter.
+ * Health bands (ok/degraded/poor) are computed at query time from the
+ * counters; a POOR edge crossing emits one bounded 60 s rate-limited
+ * "beacon_poor" event per BSSID. Exposed via /api/beacons + 'beacons'.
+ * All updates are O(1) integer struct writes inside the existing promiscuous
+ * critical section - no new tasks, no LittleFS on the frame path.
  *
  * Capture uses the esp_wifi promiscuous API available in the IDF floor used
  * by arduino-esp32 2.0.17 (IDF 4.4 base):
@@ -94,7 +105,7 @@
 #include "freertos/task.h"
 
 // ----------------------------- configuration -----------------------------
-#define FW_VERSION    "0.6.0-clients"
+#define FW_VERSION    "0.7.0-beacons"
 #define CHIP_NAME     "ESP32-C3"
 #define AP_SSID       "ESP32-SNIFFER"
 #define AP_CHANNEL    6      // default home channel (NVS may hold 1..13)
@@ -129,6 +140,22 @@
 #define EVENT_DEAUTH_CAP      16      // per-BSSID deauth burst trackers
 #define EVENT_FILE          "/events.json"
 
+// S7 passive beacon-quality analysis (integer ms/us arithmetic only; the
+// per-beacon path stays O(1) under g_mux). Health bands are computed at
+// QUERY time from the saturating counters below - never stored.
+#define BEACON_OK_MISS_ABS      2         // OK band: missed <= max(2, 5% of beacons)
+#define BEACON_OK_MISS_PCT      5         // ... percent of beacons seen
+#define BEACON_DEGRADED_PCT     25        // DEGRADED band: missed <= 25% estimate
+#define BEACON_GAP_MISS_FACTOR  3         // tsf-gap > 3 x interval -> missed estimate
+#define BEACON_TSF_JUMP_FACTOR  5         // tsf-gap > 5 x interval with no seq move -> jump
+#define BEACON_MISS_MAX         32767u    // 15-bit saturating missed-beacon estimate
+#define BEACON_TSF_JUMP_MAX     15u       // 4-bit saturating TSF-jump counter
+#define BEACON_COUNT_MAX        65535u    // 16-bit saturating beacon rx counter
+#define BEACON_GAP_MAX_CAP_MS   65535u    // 16-bit saturating largest-gap record
+#define BEACON_EVENT_MIN_MS     60000u    // per-BSS beacon_poor event rate limit (60 s)
+#define BEACON_RL_CAP           8         // bounded rate-limit table (no per-BSS timestamp)
+#define BEACON_ROWS_CAP         32        // /api/beacons + console row cap (worst-first)
+
 // session capture + export (S5)
 #define SESSION_FILE_MAX_BYTES    65536  // per-file cap for /sN.json and /sN.csv
 #define SESSION_FLUSH_DEBOUNCE_MS 60000  // open-session rewrite period (loop millis() gate)
@@ -142,6 +169,28 @@
 #define OUI_OVERLAY_FILE     "/oui.csv"
 #define OUI_OVERLAY_MAXBYTES 65536     // overlay file sanity cap
 #define OUI_NAME_MAX         32        // overlay vendor name length (PROGMEM pool allows 48)
+
+// ----------------------------- S9: device panel + presets + status LED -----
+// LED pin: GPIO8 - documented assumption (SuperMini clone standard). The repo
+// never touched any LED before this milestone; nothing in the tree allocates
+// GPIO8. All digitalWrite(LED_PIN,...) happens in loop() via led_tick() -
+// hard ban on per-frame GPIO writes.
+#define LED_PIN              8
+#define LED_MODE_IDLE        0   // capture on, idle: double-blink every 4 s
+#define LED_MODE_SWEEP       1   // sweep active: 1 short tick per channel step
+#define LED_MODE_BURST       2   // rate_burst (pps>100 edge): <=1 flash/2 s
+#define LED_MODE_REC         3   // session REC: triple pulse every 30 s
+#define LED_BLINK_MS         120 // on-time for a single LED tick
+#define IDLE_BLINK_PERIOD_MS 4000
+#define REC_PERIOD_MS        30000
+#define BURST_COOLDOWN_MS    2000
+#define PPS_BURST_EDGE       100 // >100 pps enters rate_burst LED mode
+
+// /presets.json: 3 slots, atomic tmp+rename (reusing the session pattern),
+// loaded at boot into the static struct below. File stays <1 KB.
+#define PRESET_FILE          "/presets.json"
+#define PRESET_N             3
+#define PRESET_NAME_LEN      12  // incl. NUL -> 11 usable chars
 
 // ----------------------------- bounded state -----------------------------
 enum { SEC_OPEN=0, SEC_WEP, SEC_WPA, SEC_WPA2, SEC_WPA3, SEC_WPA2_3, SEC_ENT, SEC_UNKNOWN };
@@ -174,6 +223,8 @@ struct BSS {
   int8_t   rssi;    // live (latest beacon/probe-resp), -127 = unknown
   int8_t   rmin;    // 127 = unknown
   int8_t   rmax;    // -127 = unknown
+  uint32_t bc_tsf_lo; // S7: TSF us low-32 of last received beacon (fills the
+                      // alignment hole before rsum - zero added struct bytes)
   int64_t  rsum;    // sum over mgmt RSSI samples
   uint32_t rsum_n;  // mgmt RSSI sample count
   uint32_t frames;  // total frames seen for this bssid
@@ -181,6 +232,17 @@ struct BSS {
   uint32_t last_ms;
   uint16_t beacon_int; // raw field (units of 1.024 ms)
   uint8_t  ch;         // channel of the last frame seen for this BSS (S5; 0 = unknown)
+  // ---- S7 beacon telemetry (packed into existing padding: +8 B/entry).
+  // Counters saturate; health is computed at query time, never stored.
+  // Width deviations from the stage spec are RAM-gate forced (see report):
+  // seq needs only its 12 bits, jumps saturates well below 255, missed is
+  // capped at 32767 (>> 25% of any useful observation window).
+  uint16_t bc_missed:15;      // saturating missed-beacon estimate
+  uint16_t bc_poor_latched:1; // edge-trigger flag: POOR event already emitted
+  uint16_t bc_last_seq:12;    // beacon seq of last rx (12-bit field, wrap-safe deltas)
+  uint16_t bc_tsf_jumps:4;    // saturating backward/anomalous TSF count
+  uint16_t bc_gap_max_ms;     // largest inter-beacon gap (AP clock, ms; sat 65535)
+  uint16_t bc_count;          // beacons received (sat 65535); 0 = none seen yet
   int8_t   hist[RSSI_HIST];
   uint8_t  hist_head;
   uint8_t  hist_count;
@@ -218,12 +280,19 @@ struct ChMetrics {
 };
 
 static RingEntry  g_ring[RING_SIZE];
+// S7 regression guard: beacon telemetry must fit the pre-existing padding
+// holes (+8 B/entry budget; g_bss + shared snap_bss are the only BSS arrays).
+static_assert(sizeof(BSS) == 184, "S7: BSS beacon fields exceeded the +8 B/entry RAM budget");
 static volatile uint32_t g_ring_head = 0;   // next write index
 static volatile uint32_t g_ring_total = 0;  // total frames ever written
 
 static BSS        g_bss[BSS_MAX];
 static SSIDEntry  g_ssid[SSID_MAX];
 static volatile uint8_t g_ssid_used = 0;
+// S7: shared loop-task snapshot scratch (see handle_ssids comment; sized once,
+// reused by /api/ssids, /api/beacons and the 'beacons' console command).
+static BSS        snap_bss[BSS_MAX];
+static SSIDEntry  snap_ssid[SSID_MAX];
 
 static volatile uint32_t g_total   = 0;
 static volatile uint32_t g_dropped = 0;     // ring overwrites (events after RING_SIZE writes)
@@ -285,12 +354,13 @@ static uint8_t g_moved_n = 0;
 // the file is capped at EVENT_FILE_MAX_BYTES (oldest truncated on overflow).
 static void hexmac(const uint8_t* m, char out[18]);      // fwd (helpers below)
 static void appendSsid(String& s, const uint8_t* d, uint8_t len); // fwd (helpers below)
-enum { EV_NEW_SSID=1, EV_DEAUTH_BURST=2, EV_RATE_SPIKE=3 };
+enum { EV_NEW_SSID=1, EV_DEAUTH_BURST=2, EV_RATE_SPIKE=3, EV_BEACON_POOR=4 };
 static const char* ev_type_name(uint8_t t){
   switch (t){
     case EV_NEW_SSID:     return "new_ssid";
     case EV_DEAUTH_BURST: return "deauth_burst";
     case EV_RATE_SPIKE:   return "rate_spike";
+    case EV_BEACON_POOR:  return "beacon_poor";
     default:              return "unknown";
   }
 }
@@ -322,6 +392,34 @@ static uint8_t   g_ev_baseline_cnt = 0;    // distinct pairs baselined during th
 static EvDeauth  g_ev_deauth[EVENT_DEAUTH_CAP];
 static uint32_t  g_ev_last_spike_ms = 0;
 static uint8_t   g_ev_loaded_boot = 0;     // events loaded from LittleFS at boot
+
+// ----------------------------- S9: status LED + presets state -------------
+// All of the below is touched ONLY from loop()/HTTP/console context (single
+// thread) - never from the promiscuous RX callback. LED outputs are emitted
+// exclusively by led_tick(), called from loop().
+static uint8_t   g_led_pin = LED_PIN;
+static bool      g_led_state = false;      // last written output level
+static uint8_t   g_led_mode = LED_MODE_IDLE;
+static uint32_t  g_led_phase_start = 0;    // uptime ms at current phase start
+static uint8_t   g_led_pending_off = 0;    // 1 = a blink off is scheduled
+static uint32_t  g_led_next_off_ms = 0;    // when to execute the pending off
+static uint8_t   g_led_last_sw_ch = 0;     // last sweep channel we ticked on
+static uint8_t   g_led_pps_high = 0;       // pps was > PPS_BURST_EDGE last second
+static uint8_t   g_led_burst_armed = 0;    // rising edge -> flash once
+static uint32_t  g_led_last_pps = 0;       // last committed 1 s pps sample
+static bool      g_led_enabled = true;     // persisted in presets.json ('led on|off')
+
+static struct {
+  char  name[PRESET_NAME_LEN];
+  uint8_t ch;
+  uint8_t used;
+} g_preset[PRESET_N];
+static uint8_t  g_preset_active = 0xff;  // 0..2 active slot, 0xff = none
+
+// S7: bounded per-BSSID beacon_poor rate-limit table (counter+timestamp,
+// scanned only on a POOR edge crossing, never per frame). last_ms==0 = free.
+struct BcRL { uint8_t mac[6]; uint8_t pad[2]; uint32_t last_ms; };
+static BcRL g_bc_rl[BEACON_RL_CAP];
 
 // --------------------------- session logging (S5) -------------------------
 // One active session at a time; all updates from loop()/HTTP/console context
@@ -433,6 +531,154 @@ static void ev_detect(uint8_t* f, uint16_t len, uint8_t type, uint8_t subtype,
     }
     if (nz && (db[0] & 0x01) == 0) ev_deauth_hit(db, ch, now_ms);
   }
+}
+// ---- S7 beacon-quality helpers (called with g_mux held from the RX path;
+// pure integer struct writes - no LittleFS, no allocation, no floats). ----
+// Health bands are computed at QUERY time (never stored):
+//   OK: missed <= max(BEACON_OK_MISS_ABS, BEACON_OK_MISS_PCT% of beacons)
+//       AND no TSF jumps ever (spec's "last window" is cumulative here -
+//       a windowed variant would need per-BSS timestamps we cannot afford).
+//   DEGRADED: missed <= BEACON_DEGRADED_PCT% of beacons. POOR: beyond.
+// Returns 0=ok 1=degraded 2=poor. count==0 (no beacon yet) => ok/neutral.
+static uint8_t bc_health_of(uint16_t count, uint16_t missed, uint16_t jumps){
+  if (count == 0) return 0;
+  uint32_t ok_n = (uint32_t)count * BEACON_OK_MISS_PCT / 100u;
+  if (ok_n < BEACON_OK_MISS_ABS) ok_n = BEACON_OK_MISS_ABS;
+  if (missed <= ok_n && jumps == 0) return 0;
+  uint32_t deg_n = (uint32_t)count * BEACON_DEGRADED_PCT / 100u;
+  if (missed <= deg_n) return 1;
+  return 2;
+}
+// Bounded 60 s per-BSSID rate limit for beacon_poor events. Returns true and
+// stamps 'now' when the event may fire. Full table recycles the oldest slot
+// (bounded work, no unbounded growth). g_mux held.
+static bool beacon_rl_allow(const uint8_t* mac, uint32_t now){
+  int free_i = -1, oldest_i = -1; uint32_t oldest = UINT32_MAX;
+  for (int i = 0; i < BEACON_RL_CAP; i++){
+    BcRL* r = &g_bc_rl[i];
+    if (r->last_ms){
+      if (!memcmp(r->mac, mac, 6)){
+        if (now - r->last_ms < BEACON_EVENT_MIN_MS) return false; // blocked
+        r->last_ms = now; return true;                             // re-emit
+      }
+      if (r->last_ms < oldest){ oldest = r->last_ms; oldest_i = i; }
+    } else if (free_i < 0){
+      free_i = i;
+    }
+  }
+  int use = (free_i >= 0) ? free_i : oldest_i;
+  if (use < 0) return true;          // degenerate (cap 0): do not block
+  memcpy(g_bc_rl[use].mac, mac, 6);
+  g_bc_rl[use].last_ms = now;
+  return true;
+}
+// Per-beacon telemetry update (t==0,s==8, frame_len>=36). Gaps are measured
+// on the AP clock (TSF delta of consecutive received beacons): identical to
+// an rx-clock gap for beacon streams but immune to our own dwell/hop timing.
+// S7-fix1 (root cause of C6-2 saturation, see stage report):
+//   (1) seq decode was (f[23]<<8)|(f[22]>>4); the seqctl high byte holds
+//       seq bits 4..11, so the correct decode is (f[23]<<4)|(f[22]>>4). The
+//       wrong shift made every 16th real beacon look like a +241 seq jump,
+//       and the old seq-delta missed path (see 2) saturated bc_missed at
+//       32767 on idle APs while TSF gaps stayed plausible.
+//   (2) SPEC CORRECTION: missed accounting is GAP-PRIMARY ONLY. The original
+//       stage spec added a seq-delta estimate on top of the TSF-gap estimate;
+//       both counted the same loss window (double-add) - removed.
+//   (3) The 12-bit seq is now used solely as a RETRANSMIT/DUPLICATE FILTER:
+//       same seq as this BSSID's previous beacon => copy => skip the entire
+//       gap/missed/jump/health update (no double-count). bc_count still
+//       counts every beacon frame received (rx-count semantics unchanged).
+//   (4) Bogus beacon interval (raw TU ==0 or >1000, i.e. 0 ms / >1024 ms)
+//       falls back to the 100 TU = 102.4 ms default (integer *1024/1000)
+//       for the gap math instead of disabling it.
+// O(1), integer us/ms math only.
+static void bc_update_beacon(BSS* b, const uint8_t* f, uint8_t ch, uint32_t now){
+  uint32_t tsf = (uint32_t)f[24] | ((uint32_t)f[25] << 8) |
+                 ((uint32_t)f[26] << 16) | ((uint32_t)f[27] << 24);
+  uint16_t seq = (uint16_t)(((uint16_t)f[23] << 4) | (f[22] >> 4)); // 12-bit
+  uint16_t bi = b->beacon_int;                        // raw 1.024 ms units
+  uint32_t iv_us = (bi >= 1u && bi <= 1000u) ? (uint32_t)bi * 1024u
+                                             : 102400u; // 100 TU default (S7-fix1)
+  if (b->bc_count){
+    uint16_t dseq = (uint16_t)((seq - b->bc_last_seq) & 0x0FFFu); // 12-bit wrap-safe
+    if (dseq != 0u){                 // retransmit filter: same seq => copy, skip
+    uint32_t td = tsf - b->bc_tsf_lo;        // unsigned mod-2^32 us delta
+    bool backward = (td >= (UINT32_C(1) << 31));             // AP clock went back
+    uint32_t gap_ms = td / 1000u;                         // us -> ms (exact)
+    if (backward) gap_ms = BEACON_GAP_MAX_CAP_MS;            // record as extreme
+    uint16_t gsat = (gap_ms > BEACON_GAP_MAX_CAP_MS) ? (uint16_t)BEACON_GAP_MAX_CAP_MS
+                                                     : (uint16_t)gap_ms;
+    if (gsat > b->bc_gap_max_ms) b->bc_gap_max_ms = gsat;
+    uint32_t m = b->bc_missed;
+    // Missed estimate (gap based; the ONLY missed source after S7-fix1):
+    // TSF-gap > 3x interval => round(gap/iv)-1 beacons not observed.
+    if (!backward && td > iv_us * BEACON_GAP_MISS_FACTOR){
+      uint32_t est = (td + iv_us/2u) / iv_us;
+      if (est) est -= 1u;
+      m += est;
+    }
+    if (m > BEACON_MISS_MAX) m = BEACON_MISS_MAX;
+    b->bc_missed = (uint16_t)m;
+    // TSF jump: clock moved backward, or leapt >5x the interval while the
+    // seq counter stayed still (a real beacon loss advances both together).
+    // dseq != 0 is guaranteed here by the retransmit filter above.
+    if (backward || (td > iv_us * BEACON_TSF_JUMP_FACTOR && dseq <= 1u)){
+      if (b->bc_tsf_jumps < BEACON_TSF_JUMP_MAX) b->bc_tsf_jumps++;
+    }
+    // Edge-triggered POOR event: latch per BSS + bounded 60 s rate limit.
+    uint8_t h = bc_health_of(b->bc_count, b->bc_missed, b->bc_tsf_jumps);
+    if (h == 2){
+      if (!b->bc_poor_latched && beacon_rl_allow(b->mac, now)){
+        b->bc_poor_latched = 1;
+        char det[32];   // compact form: 'missed=/gapmax=/jumps=' needs <=31 B
+        snprintf(det, sizeof(det), "%02x%02x%02x m=%u g=%ums j=%u",
+                 b->mac[3], b->mac[4], b->mac[5],
+                 (unsigned)b->bc_missed, (unsigned)b->bc_gap_max_ms,
+                 (unsigned)b->bc_tsf_jumps);
+        ev_push(EV_BEACON_POOR, ch, det, now);
+      }
+    } else {
+      b->bc_poor_latched = 0;             // recovered: re-arm the edge trigger
+    }
+    }
+  }
+  b->bc_tsf_lo = tsf;
+  b->bc_last_seq = seq;
+  if (b->bc_count < BEACON_COUNT_MAX) b->bc_count++;
+}
+// Serial 'beacons' table (loop-task context; uses the shared snap_bss scratch).
+static void beacons_print_console(void){
+  uint8_t hlt[BSS_MAX], idx[BSS_MAX];
+  int n = 0;
+  portENTER_CRITICAL(&g_mux);
+  for (int i = 0; i < BSS_MAX; i++) if (g_bss[i].used && g_bss[i].bc_count){
+    snap_bss[n] = g_bss[i]; idx[n] = (uint8_t)n; n++;
+  }
+  portEXIT_CRITICAL(&g_mux);
+  for (int i = 0; i < n; i++)
+    hlt[i] = bc_health_of(snap_bss[i].bc_count, snap_bss[i].bc_missed, snap_bss[i].bc_tsf_jumps);
+  for (int a = 1; a < n; a++){                  // worst-first, then frames desc
+    uint8_t k = idx[a]; int b = a - 1;
+    while (b >= 0 && (hlt[idx[b]] < hlt[k] ||
+           (hlt[idx[b]] == hlt[k] && snap_bss[idx[b]].frames < snap_bss[k].frames))){
+      idx[b + 1] = idx[b]; b--;
+    }
+    idx[b + 1] = k;
+  }
+  Serial.println("[beacons] bssid              ch interval beacons missed gapmax jumps health");
+  int rows = (n > BEACON_ROWS_CAP) ? BEACON_ROWS_CAP : n;
+  for (int a = 0; a < rows; a++){
+    const BSS* e = &snap_bss[idx[a]];
+    Serial.printf("[beacons] %02x:%02x:%02x:%02x:%02x:%02x %3u %7u ms %7u %6u %5u ms %5u %s\n",
+                  e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5],
+                  (unsigned)e->ch, (unsigned)((uint32_t)e->beacon_int * 1024UL / 1000UL),
+                  (unsigned)e->bc_count, (unsigned)e->bc_missed,
+                  (unsigned)e->bc_gap_max_ms, (unsigned)e->bc_tsf_jumps,
+                  hlt[idx[a]] == 2 ? "POOR" : (hlt[idx[a]] == 1 ? "DEGRADED" : "OK"));
+  }
+  if (!rows) Serial.println("[beacons] no beacon-bearing APs yet");
+  else if (n > rows) Serial.printf("[beacons] (+%u more, capped at %u)\n",
+                                   (unsigned)(n - rows), (unsigned)BEACON_ROWS_CAP);
 }
 // Called from loop() after each committed 1 s bucket (g_mux NOT held).
 // RATE_SPIKE: current bucket > EVENT_SPIKE_RATIO_NUM x the trailing
@@ -5358,7 +5604,10 @@ static void promiscuous_cb(void* buf, wifi_promiscuous_pkt_type_t ptype){
         if (b->hist_count<RSSI_HIST) b->hist_count++;
         b->sec = sec;
         if (sslen>0) b->ssid_idx=ssid_idx;
-        if (subtype==8 && frame_len>=36) b->beacon_int = (uint16_t)(f[32] | (f[33]<<8));
+        if (subtype==8 && frame_len>=36){
+          b->beacon_int = (uint16_t)(f[32] | (f[33]<<8));
+          bc_update_beacon(b, f, ch, now);   // S7 beacon telemetry (O(1), g_mux)
+        }
       }
     }
   }
@@ -6084,6 +6333,12 @@ static void start_sweep_console(uint8_t dwell){
     Serial.println("[console] sweep: start failed (channel hop error)");
 }
 static void print_diagnostics();  // fwd decl (defined later, ~L1496)
+// forward declarations (defined below, used by process_command)
+static bool presets_write_file(void);
+static void preset_apply(uint8_t idx);
+static void preset_cmd_console(const String& arg);
+static void led_tick(void);
+
 static void process_command(const String& raw){
   String line = raw;
   line.trim();
@@ -6151,10 +6406,19 @@ static void process_command(const String& raw){
     }
   } else if (cmd_l == "clients"){
     clients_print_console();
+  } else if (cmd_l == "beacons"){
+    beacons_print_console();
   } else if (cmd_l == "oui"){
     oui_print_console();
+  } else if (cmd_l == "preset"){
+    preset_cmd_console(arg);
+  } else if (cmd_l == "led"){
+    String arg_l = arg; arg_l.toLowerCase();
+    if (arg_l == "on"){ g_led_enabled = true; presets_write_file(); Serial.println("[led] on"); }
+    else if (arg_l == "off"){ g_led_enabled = false; presets_write_file(); Serial.println("[led] off"); }
+    else Serial.println("[led] usage: led on | led off");
   } else {
-    Serial.printf("[console] unknown command: \"%s\" - try: sweep [2-10] | sweep stop | home | ch <1-13> | diag | events | events clear | session [start|stop|list] | clients | oui\n",
+    Serial.printf("[console] unknown command: \"%s\" - try: sweep [2-10] | sweep stop | home | ch <1-13> | diag | events | events clear | session [start|stop|list] | clients | beacons | oui | preset [list|N|set N M|name N <txt>] | led on|off\n",
                   cmd.c_str());
   }
 }
@@ -6173,6 +6437,351 @@ static void serial_console(){
     } else {
       if (line.length() < 63) line += (char)c;
     }
+  }
+}
+
+// ----------------------------- S9: status LED + presets + /api/device -----
+
+// LED output (only called from led_tick(), which is called from loop()).
+static void led_write(bool on){
+  digitalWrite(g_led_pin, on ? HIGH : LOW);
+  g_led_state = on;
+}
+
+// Demanded mode given current device state. Sweep > session > burst > idle.
+static uint8_t led_demand_mode(void){
+  if (g_sw_state != SW_IDLE) return LED_MODE_SWEEP;
+  if (g_sess_active)         return LED_MODE_REC;
+  if (g_led_last_pps > PPS_BURST_EDGE) return LED_MODE_BURST;
+  return LED_MODE_IDLE;
+}
+
+// loop()-driven millis() LED state machine. No GPIO outside here/led_write.
+// Modes:
+//   IDLE    - capture on, idle: double-blink every 4 s
+//   SWEEP   - 1 short tick whenever the sweep channel steps
+//   BURST   - pps>100 rising edge: one flash, then >=2 s cooldown
+//   REC     - session recording: triple pulse every 30 s
+static void led_tick(void){
+  if (!g_led_enabled){ led_write(false); return; }
+  uint32_t now = millis();
+  uint8_t mode = led_demand_mode();
+
+  if (mode != g_led_mode){
+    g_led_mode = mode;
+    g_led_phase_start = now;
+    g_led_pending_off = 0;
+    g_led_next_off_ms = 0;
+    led_write(false);
+  }
+
+  // Execute a pending off (single-tick modes SWEEP/BURST).
+  if (g_led_pending_off && now >= g_led_next_off_ms){
+    led_write(false);
+    g_led_pending_off = 0;
+    g_led_next_off_ms = 0;
+  }
+
+  switch (g_led_mode){
+    case LED_MODE_IDLE: {
+      const uint32_t period = IDLE_BLINK_PERIOD_MS;
+      uint32_t t = (now - g_led_phase_start) % period;
+      if (t < LED_BLINK_MS)                    led_write(true);
+      else if (t < LED_BLINK_MS + 80)          led_write(false);
+      else if (t < 2 * LED_BLINK_MS + 80)      led_write(true);
+      else                                     led_write(false);
+      break;
+    }
+    case LED_MODE_SWEEP: {
+      if (g_sw_ch != 0 && g_sw_ch != g_led_last_sw_ch){
+        g_led_last_sw_ch = g_sw_ch;
+        led_write(true);
+        g_led_pending_off = 1;
+        g_led_next_off_ms = now + LED_BLINK_MS;
+      }
+      break;
+    }
+    case LED_MODE_BURST: {
+      if (g_led_burst_armed){
+        g_led_burst_armed = 0;
+        led_write(true);
+        g_led_pending_off = 1;
+        g_led_next_off_ms = now + LED_BLINK_MS;
+      }
+      break;
+    }
+    case LED_MODE_REC: {
+      const uint32_t period = REC_PERIOD_MS;
+      uint32_t t = (now - g_led_phase_start) % period;
+      if (t < LED_BLINK_MS)                         led_write(true);
+      else if (t < LED_BLINK_MS + 80)               led_write(false);
+      else if (t < 2 * LED_BLINK_MS + 80)           led_write(true);
+      else if (t < 2 * LED_BLINK_MS + 160)          led_write(false);
+      else if (t < 3 * LED_BLINK_MS + 160)          led_write(true);
+      else                                          led_write(false);
+      break;
+    }
+  }
+}
+
+// ---- preset default name "P <n> ch <ch>" --------------------------------
+static void preset_default_name(uint8_t idx, char out[PRESET_NAME_LEN]){
+  snprintf(out, PRESET_NAME_LEN, "P %u ch %u", (unsigned)(idx + 1),
+           (unsigned)g_preset[idx].ch);
+}
+
+// ---- presets persistence (atomic tmp+rename, reusing session pattern) ----
+static bool presets_write_file(void){
+  char tmp[24];
+  snprintf(tmp, sizeof(tmp), "%s.tmp", PRESET_FILE);
+  String s;
+  s.reserve(220);
+  s += "{\"led\":"; s += (g_led_enabled ? "true" : "false");
+  s += ",\"active\":"; s += (g_preset_active == 0xff ? -1 : (int)g_preset_active);
+  s += ",\"p\":[";
+  for (uint8_t i = 0; i < PRESET_N; i++){
+    if (i) s += ",";
+    s += "{\"n\":\"";
+    s += g_preset[i].name;
+    s += "\",\"c\":";
+    s += (int)g_preset[i].ch;
+    s += ",\"u\":"; s += (g_preset[i].used ? "true" : "false"); s += "}";
+  }
+  s += "]}";
+  File f = LittleFS.open(tmp, "w");
+  if (!f) return false;
+  size_t w = f.print(s);
+  f.close();
+  if (w != s.length()){ LittleFS.remove(tmp); return false; }
+  if (!LittleFS.rename(tmp, PRESET_FILE)){ LittleFS.remove(tmp); return false; }
+  return true;
+}
+
+static void presets_load(void){
+  if (!LittleFS.exists(PRESET_FILE)){
+    // factory defaults: P1 ch6, P2 ch1, P3 ch11; led on; no active preset
+    for (uint8_t i = 0; i < PRESET_N; i++){
+      g_preset[i].used = 1;
+      g_preset[i].ch = (uint8_t)(i == 0 ? 6 : (i == 1 ? 1 : 11));
+      preset_default_name(i, g_preset[i].name);
+    }
+    g_led_enabled = true;
+    g_preset_active = 0xff;
+    return;
+  }
+  File f = LittleFS.open(PRESET_FILE, "r");
+  if (!f) return;
+  int len = (int)f.size();
+  if (len <= 0 || len > 1024){ f.close(); return; }
+  static char buf[1024 + 1];
+  if ((int)f.read((uint8_t*)buf, (size_t)len) != len){ f.close(); return; }
+  buf[len] = '\0';
+  f.close();
+  // Minimal tolerant parse: {"led":bool,"active":N,"p":[{"n":str,"c":N,"u":bool}...]}
+  const char* p = buf;
+  p = buf;
+  // led
+  if (const char* k = strstr(p, "\"led\":")){
+    k += 6; while (*k==' '||*k=='\t') k++;
+    g_led_enabled = (*k == 't');
+  }
+  // active
+  if (const char* k = strstr(p, "\"active\":")){
+    k += 9; while (*k==' '||*k=='\t') k++;
+    long v = atol(k);
+    g_preset_active = (v >= 0 && v < PRESET_N) ? (uint8_t)v : 0xff;
+  }
+  // presets array
+  for (uint8_t i = 0; i < PRESET_N; i++){
+    g_preset[i].used = 0;
+    g_preset[i].ch = (uint8_t)(i == 0 ? 6 : (i == 1 ? 1 : 11));
+    preset_default_name(i, g_preset[i].name);
+  }
+  // name of each slot: find "n":"..." occurrences in order
+  uint8_t slot = 0;
+  const char* q = buf;
+  while (slot < PRESET_N){
+    const char* k = strstr(q, "\"n\":\"");
+    if (!k) break;
+    k += 5;
+    const char* end = strchr(k, '"');
+    if (!end) break;
+    size_t nlen = (size_t)(end - k);
+    if (nlen >= PRESET_NAME_LEN) nlen = PRESET_NAME_LEN - 1;
+    memcpy(g_preset[slot].name, k, nlen);
+    g_preset[slot].name[nlen] = '\0';
+    q = end + 1;
+    slot++;
+  }
+  // channel of each slot: find "c":N occurrences in order
+  slot = 0; q = buf;
+  while (slot < PRESET_N){
+    const char* k = strstr(q, "\"c\":");
+    if (!k) break;
+    k += 4; while (*k==' '||*k=='\t') k++;
+    long v = atol(k);
+    if (v >= 1 && v <= 13) g_preset[slot].ch = (uint8_t)v;
+    g_preset[slot].used = 1;
+    q = k;
+    slot++;
+  }
+  if (!presets_write_file()) Serial.println("[presets] boot: save-normalize failed");
+}
+
+
+static void preset_apply(uint8_t idx){
+  if (idx >= PRESET_N || !g_preset[idx].used) return;
+  uint8_t ch = g_preset[idx].ch;
+  g_channel = ch;
+  g_home_ch = ch;
+  nvs_save_home(g_home_ch);
+  esp_err_t e = esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+  g_preset_active = idx;
+  presets_write_file();
+  Serial.printf("[preset] jumped to P%u ch %u (nvs saved, %s)\n",
+                (unsigned)(idx + 1), (unsigned)ch,
+                (e == ESP_OK) ? "ok" : esp_err_to_name(e));
+}
+
+// ---- preset console command: preset | preset list | preset N | preset set N M | preset name N <txt> ----
+static void preset_cmd_console(const String& arg){
+  String a = arg; a.trim();
+  int sp = a.indexOf(' ');
+  String sub = (sp < 0) ? a : a.substring(0, sp);
+  String rest = (sp < 0) ? String() : a.substring(sp + 1); rest.trim();
+  String sub_l = sub; sub_l.toLowerCase();
+  if (sub_l == "list"){
+    for (uint8_t i = 0; i < PRESET_N; i++){
+      Serial.printf("[preset] P%u %s ch %u %s\n",
+                    (unsigned)(i + 1),
+                    g_preset[i].used ? g_preset[i].name : "-",
+                    (unsigned)g_preset[i].ch,
+                    (i == g_preset_active) ? "(active)" : "");
+    }
+    Serial.printf("[preset] led=%s active=%s\n",
+                  g_led_enabled ? "on" : "off",
+                  g_preset_active == 0xff ? "none" : String(g_preset_active + 1).c_str());
+    return;
+  }
+  if (sub_l.length() == 1 && sub_l >= "1" && sub_l <= "3"){
+    uint8_t idx = (uint8_t)(sub_l.toInt() - 1);
+    preset_apply(idx);
+    return;
+  }
+  if (sub_l == "set"){
+    int sp2 = rest.indexOf(' ');
+    String sN = (sp2 < 0) ? rest : rest.substring(0, sp2);
+    String sCh = (sp2 < 0) ? String() : rest.substring(sp2 + 1); sCh.trim();
+    int n = sN.toInt(), m = sCh.toInt();
+    if (n < 1 || n > PRESET_N || m < 1 || m > 13){ Serial.println("[preset] usage: preset set <1-3> <1-13>"); return; }
+    uint8_t idx = (uint8_t)(n - 1);
+    g_preset[idx].used = 1;
+    g_preset[idx].ch = (uint8_t)m;
+    preset_default_name(idx, g_preset[idx].name);
+    g_preset_active = idx;
+    presets_write_file();
+    Serial.printf("[preset] set P%u ch %u\n", (unsigned)n, (unsigned)m);
+    return;
+  }
+  if (sub_l == "name"){
+    int sp2 = rest.indexOf(' ');
+    String sN = (sp2 < 0) ? rest : rest.substring(0, sp2);
+    String txt = (sp2 < 0) ? String() : rest.substring(sp2 + 1); txt.trim();
+    int n = sN.toInt();
+    if (n < 1 || n > PRESET_N || !txt.length()){ Serial.println("[preset] usage: preset name <1-3> <text>"); return; }
+    uint8_t idx = (uint8_t)(n - 1);
+    g_preset[idx].used = 1;
+    size_t tlen = txt.length(); if (tlen >= PRESET_NAME_LEN) tlen = PRESET_NAME_LEN - 1;
+    memcpy(g_preset[idx].name, txt.c_str(), tlen); g_preset[idx].name[tlen] = 0;
+    presets_write_file();
+    Serial.printf("[preset] name P%u = %s\n", (unsigned)n, g_preset[idx].name);
+    return;
+  }
+  Serial.println("[preset] usage: preset | preset list | preset <1-3> | preset set <1-3> <1-13> | preset name <1-3> <text>");
+}
+
+static const char* esp_reset_reason_to_string(void){
+  int r = esp_reset_reason();
+  switch (r){
+    case 1:  return "PWRON";
+    case 3:  return "SW";
+    case 4:  return "OWD";
+    case 5:  return "DEEPSLEEP";
+    case 6:  return "SDIO";
+    case 7:  return "TG0WDT";
+    case 8:  return "TG1WDT";
+    case 9:  return "RTCWDT";
+    case 10: return "INTR";
+    case 11: return "TGCWDT";
+    case 12: return "EXT";
+    case 13: return "RTCWDT_BROWN";
+    case 14: return "BROWNOUT";
+    default: return "UNKNOWN";
+  }
+}
+
+static void handle_device(){
+  esp_chip_info_t info; esp_chip_info(&info);
+  uint32_t flash = ESP.getFlashChipSize();
+  uint32_t sketch = ESP.getSketchSize();
+  uint32_t slot = 0x200000;   // app0 slot size from partitions.csv
+  uint32_t used_pct = (slot ? (sketch * 100 / slot) : 0);
+  uint32_t lfstotal = LittleFS.totalBytes(), lfsused = LittleFS.usedBytes();
+  uint32_t nfiles = 0;
+  // count files in / (bounded scan over known filenames)
+  const char* const known[] = {
+    "/index.html", "/events.json", "/sess.idx", "/presets.json", "/oui.csv",
+    "/s1.json", "/s1.csv", "/s2.json", "/s2.csv", "/s3.json", "/s3.csv"
+  };
+  for (size_t k = 0; k < sizeof(known)/sizeof(known[0]); k++)
+    if (LittleFS.exists(known[k])) nfiles++;
+  uint8_t clients_n = 0;
+  uint8_t bss_n = 0;
+  for (int i = 0; i < BSS_MAX; i++) if (g_bss[i].used) bss_n++;
+  uint32_t events_n = 0;
+  portENTER_CRITICAL(&g_mux);
+  events_n = g_ev_fill;
+  portEXIT_CRITICAL(&g_mux);
+
+  String s;
+  s.reserve(700);
+  s += "{\"fw\":\""; s += FW_VERSION; s += "\"";
+  s += ",\"chip_model\":\""; s += CHIP_NAME; s += "\"";
+  s += ",\"chip_rev\":"; s += (int)info.revision;
+  s += ",\"sdk\":\"arduino-esp32\"";
+  s += ",\"idf\":\""; s += esp_get_idf_version(); s += "\"";
+  s += ",\"app\":{\"label\":\""; s += FW_VERSION; s += "\",\"addr\":";
+  s += (unsigned)0x10000; s += ",\"size\":"; s += (unsigned)slot;
+  s += ",\"used_pct_of_slot\":"; s += (int)used_pct; s += "}";
+  s += ",\"boot\":{\"heap_free\":"; s += (unsigned)ESP.getFreeHeap();
+  s += ",\"heap_min\":"; s += (unsigned)ESP.getMinFreeHeap();
+  s += ",\"max_alloc\":"; s += (unsigned)0;
+  // max_alloc not tracked; report 0 (bounded, no dynamic alloc in handler)
+  s += ",\"reset_reason\":\""; s += esp_reset_reason_to_string(); s += "\"";
+  s += ",\"uptime_s\":"; s += (millis() / 1000); s += "}";
+  s += ",\"fs\":{\"total\":"; s += (unsigned)lfstotal;
+  s += ",\"used\":"; s += (unsigned)lfsused;
+  s += ",\"files\":"; s += (unsigned)nfiles; s += "}";
+  s += ",\"counters\":{\"events\":"; s += (unsigned)events_n;
+  s += ",\"sessions_last_id\":"; s += (unsigned)g_sess_last_closed;
+  s += ",\"clients\":"; s += (unsigned)clients_n;
+  s += ",\"bss\":"; s += (unsigned)bss_n; s += "}";
+  s += "}";
+  server.send(200, "application/json", s);
+}
+
+static void handle_presets(){
+  String s;
+  s.reserve(260);
+  s += "{\"led\":"; s += (g_led_enabled ? "true" : "false");
+  s += ",\"active\":"; s += (g_preset_active == 0xff ? -1 : (int)g_preset_active);
+  s += ",\"p\":[";
+  for (uint8_t i = 0; i < PRESET_N; i++){
+    if (i) s += ",";
+    s += "{\"n\":\""; s += g_preset[i].name; s += ",\"c\":"; s += (int)g_preset[i].ch;
+
+
+    s += ",\"u\":"; s += (g_preset[i].used ? "true" : "false"); s += "}";
   }
 }
 
@@ -6293,9 +6902,9 @@ void handle_packets() {
   server.send(200, "application/json", s);
 }
 void handle_ssids() {
-  static BSS snap_bss[BSS_MAX];
-  static SSIDEntry snap_ssid[SSID_MAX];
-
+  // S7: snap_bss/snap_ssid are file-scope snapshot scratch shared by the
+  // loop-task handlers only (/api/ssids, /api/beacons, console 'beacons') -
+  // WebServer + serial run single-threaded in loop(), never concurrently.
   int idx[BSS_MAX];
   int n = 0;
   portENTER_CRITICAL(&g_mux);
@@ -6516,6 +7125,60 @@ void handle_clients(){
     s += ",\"last_s\":"; s += (unsigned)(c->last_ms / 1000);
     s += ",\"first_s\":"; s += (unsigned)(c->first_ms / 1000);
     s += "}";
+  }
+  s += "]}";
+  server.send(200, "application/json", s);
+}
+
+// ---- beacon-quality API (S7; additive; existing endpoints unchanged) ----
+// GET /api/beacons -> {"count":N,"beacons":[{bssid,ssid,ch,interval_ms,
+// beacons,missed,gap_max_ms,tsf_jumps,health:"ok|degraded|poor"}...]}
+// Rows: BSS entries with >=1 beacon received; worst health first, ties by
+// frames desc; serialized rows capped at BEACON_ROWS_CAP, count is the
+// pre-cap total. Health is computed here (query time), never stored.
+void handle_beacons(){
+  uint8_t hlt[BSS_MAX], idx[BSS_MAX];
+  int n = 0;
+  portENTER_CRITICAL(&g_mux);
+  for (int i = 0; i < BSS_MAX; i++) if (g_bss[i].used && g_bss[i].bc_count){
+    snap_bss[n] = g_bss[i]; idx[n] = (uint8_t)n; n++;
+  }
+  for (int i = 0; i < SSID_MAX; i++) snap_ssid[i] = g_ssid[i];
+  portEXIT_CRITICAL(&g_mux);
+  for (int i = 0; i < n; i++)
+    hlt[i] = bc_health_of(snap_bss[i].bc_count, snap_bss[i].bc_missed, snap_bss[i].bc_tsf_jumps);
+  for (int a = 1; a < n; a++){
+    uint8_t k = idx[a]; int b = a - 1;
+    while (b >= 0 && (hlt[idx[b]] < hlt[k] ||
+           (hlt[idx[b]] == hlt[k] && snap_bss[idx[b]].frames < snap_bss[k].frames))){
+      idx[b + 1] = idx[b]; b--;
+    }
+    idx[b + 1] = k;
+  }
+  int rows = (n > BEACON_ROWS_CAP) ? BEACON_ROWS_CAP : n;
+  String s;
+  s.reserve((size_t)rows * 150 + 48);
+  s += "{\"count\":"; s += n;
+  s += ",\"beacons\":[";
+  for (int a = 0; a < rows; a++){
+    const BSS* e = &snap_bss[idx[a]];
+    if (a) s += ",";
+    s += "{\"bssid\":\""; appendMac(s, e->mac); s += "\",\"ssid\":";
+    if (e->ssid_idx < 255 && e->ssid_idx < SSID_MAX && snap_ssid[e->ssid_idx].used) {
+      int len = snap_ssid[e->ssid_idx].len > SSID_MAXLEN ? SSID_MAXLEN : snap_ssid[e->ssid_idx].len;
+      s += "\""; appendSsid(s, snap_ssid[e->ssid_idx].data, (uint8_t)len); s += "\"";
+    } else {
+      s += "null";
+    }
+    s += ",\"ch\":"; s += (int)e->ch;
+    s += ",\"interval_ms\":"; s += (unsigned)((uint32_t)e->beacon_int * 1024UL / 1000UL);
+    s += ",\"beacons\":"; s += (unsigned)e->bc_count;
+    s += ",\"missed\":"; s += (unsigned)e->bc_missed;
+    s += ",\"gap_max_ms\":"; s += (unsigned)e->bc_gap_max_ms;
+    s += ",\"tsf_jumps\":"; s += (unsigned)e->bc_tsf_jumps;
+    s += ",\"health\":\"";
+    s += (hlt[idx[a]] == 2 ? "poor" : (hlt[idx[a]] == 1 ? "degraded" : "ok"));
+    s += "\"}";
   }
   s += "]}";
   server.send(200, "application/json", s);
@@ -6770,6 +7433,7 @@ static void reset_stats(){
   g_ssid_used=0;
   memset(g_cli,0,sizeof(g_cli));          // S6: client table is capture statistics too
   g_cli_n=0;
+  memset(g_bc_rl,0,sizeof(g_bc_rl));      // S7: beacon event rate-limit table
   memset(g_rate,0,sizeof(g_rate));
   g_rate_idx=0; g_rate_in_progress=0; g_rate_bucket_start=millis(); g_rate_window_ms=0;
   portEXIT_CRITICAL(&g_mux);
@@ -6820,7 +7484,7 @@ static void banner(){
   Serial.printf("events ready (loaded=%u)\n", (unsigned)g_ev_loaded_boot);
   Serial.printf("sessions: last closed id=%u (/sess.idx) - newest %u kept\n",
                  (unsigned)g_sess_last_closed, (unsigned)SESSION_KEEP);
-  Serial.println("console commands: sweep [2-10] | sweep stop | home | ch <1-13> | diag | events | events clear | session [start|stop|list] | clients | oui");
+  Serial.println("console commands: sweep [2-10] | sweep stop | home | ch <1-13> | diag | events | events clear | session [start|stop|list] | clients | beacons | oui");
   Serial.printf("oui: table=%lu overlay=%u sorted=%s (counters via 'oui')\n",
                  (unsigned long)OUI_TABLE_N, (unsigned)g_oui_ov_n,
                  g_oui_sorted_bad ? "FAIL" : "ok");
@@ -6830,6 +7494,8 @@ void setup(){
   delay(200);
 
   pinMode(BTN_PIN, INPUT_PULLUP);
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
 
   nvs_load_home();
 
@@ -6854,6 +7520,7 @@ void setup(){
   if (!g_oui_sorted_bad) Serial.printf("oui table ok (N=%lu)\n", (unsigned long)OUI_TABLE_N);
   else Serial.printf("oui table SORT FAULT at #%lu\n", (unsigned long)g_oui_sorted_bad);
   oui_overlay_load();                    // S6: optional /oui.csv override (loop-side, boot only)
+  presets_load();                        // S9: load /presets.json into static preset struct (factory defaults if absent)
 
   server.on("/", HTTP_GET, handle_index);
   server.on("/api/stats", HTTP_GET, handle_stats);
@@ -6864,6 +7531,7 @@ void setup(){
   server.on("/api/frames", HTTP_GET, handle_frames);
   server.on("/api/events", HTTP_GET, handle_events);
   server.on("/api/clients", HTTP_GET, handle_clients);
+  server.on("/api/beacons", HTTP_GET, handle_beacons);
   server.on("/api/sweep", HTTP_GET, handle_sweep);
   server.on("/api/sweep/start", HTTP_GET, handle_sweep_start);
   server.on("/api/sweep/stop", HTTP_GET, handle_sweep_stop);
@@ -6872,6 +7540,8 @@ void setup(){
   server.on("/api/session/stop", HTTP_GET, handle_session_stop);
   server.on("/api/session/list", HTTP_GET, handle_session_list);
   server.on("/api/session/export", HTTP_GET, handle_session_export);
+  server.on("/api/device", HTTP_GET, handle_device);      // S9: device panel
+  server.on("/api/presets", HTTP_GET, handle_presets);    // S9: channel presets
   server.onNotFound(handle_404);
   server.begin();
 
@@ -6890,6 +7560,7 @@ void setup(){
 }
 void loop(){
   server.handleClient();
+  led_tick();                                     // S9: GPIO8 status LED, loop-driven only
   button_check();
   serial_console();
   sweep_tick();
@@ -6913,6 +7584,11 @@ void loop(){
     g_rate_bucket_start = now;
     portEXIT_CRITICAL(&g_mux);
     ev_rate_check((uint16_t)pps, ev_base, ev_bn);
+    // S9: rate_burst LED edge (pps > 100 rising edge -> one flash, >=2 s cooldown)
+    bool high = (uint16_t)pps > PPS_BURST_EDGE;
+    if (high && !g_led_pps_high) g_led_burst_armed = 1;
+    g_led_pps_high = high;
+    g_led_last_pps = (uint16_t)pps;
   }
   // S4: debounced write-through of the event ring to LittleFS.
   if (g_ev_pending && (millis() - g_ev_last_flush_ms) >= EVENT_FLUSH_DEBOUNCE_MS){

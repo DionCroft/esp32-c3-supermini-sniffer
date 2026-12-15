@@ -118,6 +118,13 @@ border:1px solid rgba(0,0,0,.45);z-index:2}
 color:var(--fg);padding:4px 7px;font-family:'VT323',monospace;font-size:14px}
 .controls label{font-size:14px;color:var(--dim);display:inline-flex;gap:5px;align-items:center;cursor:pointer}
 .controls input[type=checkbox]{accent-color:var(--grass)}
+/* preset chips (header strip) */
+.preset{display:inline-flex;align-items:center;gap:4px;background:var(--head);border:3px solid var(--border);padding:4px 7px;box-shadow:3px 3px 0 rgba(0,0,0,.3)}
+.preset .k{font:7px 'Press Start 2P',monospace;color:var(--dim);letter-spacing:.05em}
+.preset .v{font-size:14px}
+.preset.active{border-color:var(--accent)}
+.preset.active .k{color:var(--accent)}
+.preset.active .v{color:var(--fg)}
 /* tables */
 .scroll{max-height:420px;overflow:auto}
 .scroll.tall{max-height:480px}
@@ -179,6 +186,13 @@ border-bottom:1px dashed rgba(0,0,0,.3);white-space:nowrap;overflow:hidden}
 .ev-newssid{color:var(--gold)}
 .ev-deauth{color:var(--bad)}
 .ev-spike{color:var(--accent2)}
+.ev-beacon{color:var(--bad)}
+/* S7 beacon-health badges: theme-var based so FARM + TRON both map
+   green/yellow/red (TRON: cyan/gold/pink - the palettes' semantic trio) */
+.hb{font-weight:bold}
+.hb-ok{color:var(--grass)}
+.hb-deg{color:var(--gold)}
+.hb-poor{color:var(--bad)}
 .evlist li.ev-fresh{animation:evflash 1.5s ease-out}
 @keyframes evflash{0%{background:rgba(255,210,62,.45)}100%{background:transparent}}
 /* clients panel (S6) */
@@ -213,6 +227,7 @@ html.tron .vc{text-shadow:var(--glow)}
       <span class="live"><span class="dot" id="livedot"></span><span id="live">connecting&hellip;</span></span>
       <button class="btn" id="themebtn">FARM / TRON</button>
       <button class="btn" id="sfxbtn">SFX: OFF</button>
+      <div class="presets" id="presets" style="display:none;gap:6px;align-items:center"></div>
     </div>
   </header>
 
@@ -290,6 +305,15 @@ html.tron .vc{text-shadow:var(--glow)}
         <div class="head"><h2>EVENTS <span id="evcount" style="color:var(--dim)"></span></h2></div>
         <ul id="evlist" class="evlist"></ul>
       </div>
+      <div class="panel">
+        <div class="head"><h2>DEVICE <span id="devcount" style="color:var(--dim)"></span></h2></div>
+        <div class="scroll" style="max-height:190px;overflow:auto">
+          <table style="font-size:13px">
+            <thead><tr><th>item</th><th>value</th></tr></thead>
+            <tbody id="devtbody"></tbody>
+          </table>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -302,6 +326,22 @@ html.tron .vc{text-shadow:var(--glow)}
           <th>avg</th><th>max</th><th>frames</th><th>first(s)</th><th>last(s)</th><th>beacon int</th>
         </tr></thead>
         <tbody id="bss"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- S7 BEACON HEALTH: per-AP passive beacon quality (interval drift /
+       missed-beacon estimate / TSF jumps). Row click reuses the existing
+       RSSI drilldown (showRssi) - same BSSID key, no new server path. -->
+  <div class="panel">
+    <div class="head"><h2>BEACON HEALTH (per AP) &mdash; click for RSSI history</h2><span class="b" id="beacount" style="color:var(--dim)"></span></div>
+    <div class="scroll">
+      <table>
+        <thead><tr>
+          <th>bssid</th><th>ssid</th><th>ch</th><th>interval</th><th>missed</th>
+          <th>gapmax</th><th>jumps</th><th>health</th>
+        </tr></thead>
+        <tbody id="beacs"></tbody>
       </table>
     </div>
   </div>
@@ -327,14 +367,14 @@ html.tron .vc{text-shadow:var(--glow)}
     <div class="vals" id="rssiVals"></div>
   </div>
 
-  <div class="footer">poll every 2 s &middot; /api/stats /api/packets /api/ssids /api/rate /api/frames /api/sweep /api/events /api/session /api/clients + /api/rssi on click &middot; session export: /api/session/export?fmt=csv|json &middot; 17 endpoints total (incl. /) &middot; SFX off by default &middot; all sound generated in-browser</div>
+  <div class="footer">poll every 2 s &middot; /api/stats /api/packets /api/ssids /api/rate /api/frames /api/sweep /api/events /api/session /api/clients /api/beacons /api/device /api/presets + /api/rssi on click &middot; session export: /api/session/export?fmt=csv|json &middot; 20 endpoints total (incl. /) &middot; SFX off by default &middot; all sound generated in-browser</div>
 </div>
 <div id="spark"></div>
 
 <script>
 "use strict";
 const $=id=>document.getElementById(id);
-const API={stats:'/api/stats',packets:'/api/packets?n=80',ssids:'/api/ssids',rate:'/api/rate',frames:'/api/frames',rssi:b=>'/api/rssi?bssid='+encodeURIComponent(b),sweep:'/api/sweep',sweepStart:d=>'/api/sweep/start?dwell='+d,sweepStop:'/api/sweep/stop',events:'/api/events',session:'/api/session',sessionStart:'/api/session/start',sessionStop:'/api/session/stop',sessionList:'/api/session/list',sessionExport:(id,fmt)=>'/api/session/export?fmt='+fmt+(id!=null?'&id='+encodeURIComponent(id):''),clients:'/api/clients'};
+const API={stats:'/api/stats',packets:'/api/packets?n=80',ssids:'/api/ssids',rate:'/api/rate',frames:'/api/frames',rssi:b=>'/api/rssi?bssid='+encodeURIComponent(b),sweep:'/api/sweep',sweepStart:d=>'/api/sweep/start?dwell='+d,sweepStop:'/api/sweep/stop',events:'/api/events',session:'/api/session',sessionStart:'/api/session/start',sessionStop:'/api/session/stop',sessionList:'/api/session/list',sessionExport:(id,fmt)=>'/api/session/export?fmt='+fmt+(id!=null?'&id='+encodeURIComponent(id):''),clients:'/api/clients',beacons:'/api/beacons',device:'/api/device',presets:'/api/presets'};
 const TYPE_NAMES=['MGMT','CTRL','DATA','OTHER'];
 const SUB_NAMES=['assoc-req','assoc-resp','reassoc-req','reassoc-resp','probe-req','probe-resp','reserved','reserved','beacon','atim','disassoc','auth','deauth','action','action-noack','reserved'];
 const CTRL_SUB={8:'Block-ACK-Req',9:'Block-ACK',10:'PS-Poll',11:'RTS',12:'CTS',13:'ACK',14:'CF-End',15:'CF-End-ACK'};
@@ -603,6 +643,48 @@ function renderBss(bss){
   }).join('');
 }
 
+/* ---- BEACON HEALTH panel (S7): per-AP passive beacon quality from
+   /api/beacons, polled on the 2 s batch (failure-tolerant like events/
+   clients: older firmware keeps the panel idle, never breaks the poll).
+   Rows arrive worst-health-first (device-sorted, capped at 32); columns:
+   bssid/ssid, channel, beacon interval (from the beacon IE), cumulative
+   missed-beacon estimate, largest inter-beacon gap, TSF-jump count and a
+   health badge (green/yellow/red via theme vars, both palettes).
+   Row click reuses the existing RSSI drilldown (showRssi) - it keys on
+   BSSID only, so it is trivially shareable; no numeric-detail fallback
+   row was needed. ---- */
+let beaconsErrOnce=false;
+function renderBeacons(d){
+  const tb=$('beacs');
+  if(!d){
+    $('beacount').textContent='';
+    tb.innerHTML='<tr><td colspan="8" class="empty">BEACONS ENDPOINT UNAVAILABLE</td></tr>';
+    return;
+  }
+  const bs=d.beacons||[];
+  $('beacount').textContent=bs.length?(' '+bs.length+(d.count!=null&&d.count>bs.length?'/'+d.count:'')+' of 32)'):'';
+  if(!bs.length){tb.innerHTML='<tr><td colspan="8" class="empty">no beacon-bearing APs seen yet</td></tr>';return;}
+  tb.innerHTML=bs.map(b=>{
+    const h=(b.health==='poor')?'poor':(b.health==='degraded'?'deg':'ok');
+    const label=h==='deg'?'DEGRADED':h.toUpperCase();
+    return '<tr class="beac-row" data-bssid="'+esc(b.bssid)+'" data-ssid="'+esc(b.ssid==null?'':b.ssid)+'">'+
+      '<td>'+esc(b.bssid)+'</td>'+
+      '<td>'+(b.ssid==null?'<span style="color:var(--dim)">&mdash;</span>':esc(b.ssid))+'</td>'+
+      '<td>'+(b.ch?b.ch:'&mdash;')+'</td>'+
+      '<td>'+(b.interval_ms?b.interval_ms+' ms':'&mdash;')+'</td>'+
+      '<td>'+(b.missed!=null?b.missed.toLocaleString():'&mdash;')+'</td>'+
+      '<td>'+(b.gap_max_ms!=null?b.gap_max_ms.toLocaleString()+' ms':'&mdash;')+'</td>'+
+      '<td>'+(b.tsf_jumps!=null?b.tsf_jumps:'&mdash;')+'</td>'+
+      '<td class="hb hb-'+h+'">'+label+'</td>'+
+    '</tr>';
+  }).join('');
+}
+$('beacs').addEventListener('click',e=>{
+  const tr=e.target.closest('tr.beac-row');
+  if(!tr)return;
+  showRssi(tr.getAttribute('data-bssid'),tr.getAttribute('data-ssid')||'');
+});
+
 /* ---- retro pixel charts: imageSmoothing off, stepped staircase lines, 1px theme-coloured grid,
        blocky pixel marker/bars; redraw only on data arrival (no animation loops) ---- */
 function pxChart(id,vals,o){
@@ -758,7 +840,8 @@ function renderFrames(types,sub){
    the SFX toggle is off, which is the default) ---- */
 const EV_META={new_ssid:{g:'\u2605',cls:'ev-newssid',name:'NEW SSID'},
                deauth_burst:{g:'\u2715',cls:'ev-deauth',name:'DEAUTH BURST'},
-               rate_spike:{g:'\u25b2',cls:'ev-spike',name:'RATE SPIKE'}};
+               rate_spike:{g:'\u25b2',cls:'ev-spike',name:'RATE SPIKE'},
+               beacon_poor:{g:'\u25a0',cls:'ev-beacon',name:'BEACON POOR'}};
 let evLastCount=-1,evLastNewest=null,eventsErrOnce=false;
 function evAge(s){if(s<60)return s+'s';return Math.floor(s/60)+'m '+(s%60)+'s';}
 function evSfx(t){if(t==='new_ssid')sfxNew();else if(t==='deauth_burst')sfxDeauth();else if(t==='rate_spike')sfxSpike();}
@@ -803,6 +886,8 @@ function renderEvents(d,up){
    Newest-active first, capped at 48 rows by the device. Vendor chips are
    coloured on the device-resolved OUI (oui_known), dim '?' when unknown. ---- */
 let clientsErrOnce=false;
+let deviceErrOnce=false, presetsErrOnce=false;
+let lastPresets=null;
 let lastClients=null,statsUptimeCache=null;
 const openClients=new Set();
 function cliAge(up,ls){
@@ -862,6 +947,45 @@ $('clis').addEventListener('click',e=>{
   renderClients(lastClients,statsUptimeCache);
 });
 
+
+/* ---- DEVICE panel (S9): /api/device, failure-tolerant ---- */
+function renderDevice(d){
+  $('devcount').textContent=d?(' ('+(d.counters?d.counters.bss:0)+' bssids)') : '';
+  if(!d){ $('devtbody').innerHTML='<tr><td colspan="2" class="empty">DEVICE ENDPOINT UNAVAILABLE</td></tr>'; return; }
+  const boot=d.boot||{}, fs=d.fs||{}, c=d.counters||{}, app=d.app||{};
+  const rows=[
+    ['firmware',d.fw],['chip',d.chip_model+' rev '+(d.chip_rev!=null?d.chip_rev:'?')],
+    ['sdk','arduino-esp32'],['idf',d.idf||''],
+    ['app addr','0x'+(app.addr!=null?app.addr:0).toString(16)],
+    ['app used',(app.used_pct_of_slot!=null?app.used_pct_of_slot:0)+' % of slot'],
+    ['boot reason',boot.reset_reason||''],['uptime',boot.uptime_s!=null?boot.uptime_s+' s':''],
+    ['heap free',(boot.heap_free!=null?Math.floor(boot.heap_free/1024):0)+' KB'],
+    ['heap min',(boot.heap_min!=null?Math.floor(boot.heap_min/1024):0)+' KB'],
+    ['fs total',(fs.total!=null?Math.floor(fs.total/1024):0)+' KB'],
+    ['fs used',(fs.used!=null?Math.floor(fs.used/1024):0)+' KB'],
+    ['fs files',fs.files!=null?fs.files:0],
+    ['events',c.events!=null?c.events:0],['sessions last',c.sessions_last_id!=null?c.sessions_last_id:0],
+    ['clients',c.clients!=null?c.clients:0],['bssids',c.bss!=null?c.bss:0]
+  ];
+  $('devtbody').innerHTML=rows.map(r=>'<tr><td>'+esc(r[0])+'</td><td>'+esc(r[1])+'</td></tr>').join('');
+}
+
+/* ---- PRESETS (S9): /api/presets, header strip chips + active highlight ---- */
+function renderPresets(p){
+  const strip=$('presets');
+  if(!p){ strip.style.display='none'; return; }
+  strip.style.display='inline-flex';
+  const active=p.active!=null?p.active:-1;
+  strip.innerHTML=(p.p||[]).map((slot,i)=>{
+    const isActive=i===active;
+    return '<div class="preset'+(isActive?' active':'')+'">'+
+      '<span class="k">P'+(i+1)+'</span>'+
+      '<span class="v">'+esc(slot.n||('P '+(i+1)))+' ch '+esc(slot.c)+'</span>'+
+      '</div>';
+  }).join('');
+  lastPresets=p;
+}
+
 /* ---- RSSI history (on row click, existing endpoint) ---- */
 async function showRssi(bssid,ssid){
   const panel=$('rssiPanel');
@@ -903,12 +1027,15 @@ async function poll(){
   pollInFlight=true;
   try{
     const results=await Promise.allSettled([
-      jget(API.stats),jget(API.packets),jget(API.ssids),jget(API.rate),jget(API.frames),jget(API.sweep),jget(API.events),jget(API.session),jget(API.clients)
+      jget(API.stats),jget(API.packets),jget(API.ssids),jget(API.rate),jget(API.frames),jget(API.sweep),jget(API.events),jget(API.session),jget(API.clients),jget(API.beacons),jget(API.device),jget(API.presets)
     ]);
     const sweepRes=results[5];
     const eventsRes=results[6];
     const sessionRes=results[7];
     const clientsRes=results[8];
+    const beaconsRes=results[9];
+    const deviceRes=results[10];
+    const presetsRes=results[11];
     const firstErr=results.slice(0,5).find(r=>r.status==='rejected');
     if(firstErr){
       setLive(false,'poll error: '+(firstErr.reason&&firstErr.reason.message?firstErr.reason.message:String(firstErr.reason)));
@@ -960,6 +1087,20 @@ async function poll(){
       }
       renderClients(null,stats.uptime_s);
     }
+    if(beaconsRes.status==='fulfilled'){
+      renderBeacons(beaconsRes.value);
+      beaconsErrOnce=false;
+    }else{
+      if(!beaconsErrOnce){
+        beaconsErrOnce=true;
+        addLog('sys','beacons endpoint unavailable (older firmware?) - beacon panel idle');
+      }
+      renderBeacons(null);
+    }
+    if(deviceRes.status==='fulfilled'){ renderDevice(deviceRes.value); deviceErrOnce=false; }
+    else{ if(!deviceErrOnce){ deviceErrOnce=true; addLog('sys','device endpoint unavailable (older firmware?) - device panel idle'); } renderDevice(null); }
+    if(presetsRes.status==='fulfilled'){ renderPresets(presetsRes.value); presetsErrOnce=false; }
+    else{ if(!presetsErrOnce){ presetsErrOnce=true; addLog('sys','presets endpoint unavailable (older firmware?) - presets idle'); } renderPresets(null); }
     setLive(true);
   }catch(e){
     setLive(false,'poll error: '+e.message);
