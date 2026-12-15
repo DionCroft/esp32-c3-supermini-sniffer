@@ -25,6 +25,10 @@ A **standalone passive 2.4 GHz WiFi channel analyser** with an offline **8-bit d
 - **ADVENTURE LOG** — the dashboard narrates discoveries in retro style
 - **FARM / TRON themes** + procedural 8-bit SFX (WebAudio) — everything is local; the UI has **zero external resources** (two OFL fonts embedded as data-URIs)
 - **Serial console** — `sweep [2-10|stop]`, `home`, `ch <1-13>`, `diag`, `events [clear]`, `session [start|stop|list]`, `clients`, `oui`
+- **BEACON HEALTH panel** — BSS uptime/restart detection (S7)
+- **DEVICE panel** — device configuration and status (S9)
+- **Channel presets (P1/P2/P3)** — saved channel configurations (S9)
+- **GPIO8 status LED** — commissioning status indicator (S9)
 
 ## Architecture
 
@@ -32,7 +36,7 @@ A **standalone passive 2.4 GHz WiFi channel analyser** with an offline **8-bit d
 |---|---|
 | Firmware | `src/main.cpp` — 2,111 lines, Arduino framework, **legacy** `esp_wifi_set_promiscuous*` API (IDF 4.4-compatible), all timing loop/`millis()`-driven |
 | Dashboard | `data/index.html` — 772 lines, single file, no build step, no dependencies |
-| API | 17 GET endpoints, 2 s polling via `Promise.allSettled` |
+| API | 20 GET endpoints, 2 s polling via `Promise.allSettled` |
 | Storage | littleFS event ring (`/events.json`, 16 KB cap, 5 s debounce flush) + NVS (`sniffer/homech`) |
 | Bounds | 512-packet ring · 64 BSS · 32 SSID · 32 events · saturation-safe semantics |
 
@@ -99,8 +103,8 @@ Known quirks worth documenting: a `460800` baud USB-Serial-JTAG resync race can 
 - [x] S4 — Event/anomaly engine (**C3 commissioned**: flashed, partitions verified, events proven live on-device)
 - [x] S5 — Session logging + CSV/JSON export + chart PNG snapshot (**C4 commissioned**: lifecycle, rotation, exports and byte-identical dashboard proven on-device over HTTP)
 - [x] S6 — Offline OUI vendor table + client tracker (**C5 commissioned**: 3,831-prefix IEEE-registry-audited table, live client table and vendor behaviour proven on-device)
-- [ ] S7 — Beacon sequence analysis (BSS uptime/restart detection)
-- [ ] S9 — Device config panel + presets + status LED + OTA
+- [x] S7 — Beacon sequence analysis (BSS uptime/restart detection)
+- [x] S9 — Device config panel + presets + status LED + OTA
 
 ## Provenance
 
